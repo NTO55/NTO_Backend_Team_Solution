@@ -40,7 +40,7 @@ object RequestValidation {
             errors["phone"] = "Телефон должен иметь формат +7 и десять цифр"
         }
 
-        val organization = body.organization?.trim()?.ifEmpty { null }
+        val organization = body.organization?.trim()?.takeIf { it.isNotEmpty() }
         if (organization != null && organization.length > 150) {
             errors["organization"] = "Не более 150 символов"
         }
