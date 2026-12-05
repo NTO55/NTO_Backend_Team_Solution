@@ -12,6 +12,20 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17.10
+        env:
+          POSTGRES_DB: nto_team
+          POSTGRES_USER: nto
+          POSTGRES_PASSWORD: nto
+        ports:
+          - 5435:5432
+        options: >-
+          --health-cmd "pg_isready -U nto -d nto_team"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -22,5 +36,63 @@ jobs:
           java-version: "17"
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
-      - name: Build and test
+      - name: Build and unit-test
         run: ./gradlew test bootJar --no-daemon
+      - name: Start application and smoke-test PostgreSQL API
+        env:
+          DB_URL: jdbc:postgresql://127.0.0.1:5435/nto_team
+          DB_USER: nto
+          DB_PASSWORD: nto
+          ADMIN_KEY: ci-admin
+          SERVER_PORT: "8080"
+        run: |
+          ./gradlew bootRun --no-daemon > /tmp/nto-app.log 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+
+          ready=false
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/api/1111/auth > /tmp/auth.json; then
+              ready=true
+              break
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              cat /tmp/nto-app.log
+              exit 1
+            fi
+            sleep 2
+          done
+          if [ "$ready" != true ]; then
+            cat /tmp/nto-app.log
+            exit 1
+          fi
+
+          grep -q 'Иванов Иван Иванович' /tmp/auth.json
+          curl -fsS http://127.0.0.1:8080/api/1111/requests > /tmp/requests.json
+          grep -q '"id":1' /tmp/requests.json
+
+          from=$(TZ=Europe/Moscow date -d '+10 minutes' '+%Y-%m-%dT%H:%M:%S')
+          to=$(TZ=Europe/Moscow date -d '+20 minutes' '+%Y-%m-%dT%H:%M:%S')
+          body="{\"fullName\":\"CI Guest Name\",\"phone\":\"+79990000001\",\"organization\":\"CI\",\"purpose\":\"CI smoke test\",\"validFrom\":\"$from\",\"validTo\":\"$to\"}"
+
+          created=$(curl -fsS -X POST http://127.0.0.1:8080/api/1111/requests \
+            -H 'Content-Type: application/json' -d "$body")
+          echo "$created" | grep -q '"status":"PENDING"'
+          request_id=$(echo "$created" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+
+          duplicate_code=$(curl -sS -o /tmp/duplicate.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8080/api/1111/requests \
+            -H 'Content-Type: application/json' -d "$body")
+          test "$duplicate_code" = "409"
+
+          cancelled=$(curl -fsS -X POST "http://127.0.0.1:8080/api/1111/requests/$request_id/cancel")
+          echo "$cancelled" | grep -q '"status":"CANCELLED"'
+
+          approved=$(curl -fsS -X PATCH http://127.0.0.1:8080/api/admin/requests/1 \
+            -H 'Content-Type: application/json' -H 'X-Admin-Key: ci-admin' \
+            -d '{"status":"APPROVED"}')
+          echo "$approved" | grep -q '"status":"APPROVED"'
+
+          unauthorized_code=$(curl -sS -o /tmp/unauthorized.json -w '%{http_code}' \
+            http://127.0.0.1:8080/api/ZZZZ/auth)
+          test "$unauthorized_code" = "401"
