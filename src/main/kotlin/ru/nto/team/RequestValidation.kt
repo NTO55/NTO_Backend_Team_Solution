@@ -6,7 +6,7 @@ import java.time.format.DateTimeFormatterBuilder
 import java.time.format.ResolverStyle
 import java.util.Locale
 
-internal data class ValidatedCreate(
+data class ValidatedCreate(
     val fullName: String,
     val phone: String,
     val organization: String?,
